@@ -1,315 +1,218 @@
-"""
-╔══════════════════════════════════════════════════════════════╗
-║       SHOPEE AUTO-REPLY BOT — PRATIK Distribuidora           ║
-║       Engenheiro: Script Python + Playwright                 ║
-╚══════════════════════════════════════════════════════════════╝
+"""Resposta automática fora do horário humano no chat da Shopee (PRATIK).
 
-Regra de Horário:
-  • Seg–Sex → responde entre 16:00–23:59 e 00:00–09:00
-  • Sáb–Dom → responde qualquer horário
-  • 09:01–15:59 (Seg–Sex) → standby (atendimento humano)
-"""
+Uso:
+  python bot.py --login      # uma vez: abre o navegador, você loga e aperta ENTER
+  python bot.py --dry-run    # mostra quem seria respondido, sem enviar nada
+  python bot.py              # roda de verdade, em loop
 
+Horários, feriados e texto ficam em config.json.
+"""
+import argparse
 import asyncio
-import random
 import json
-import os
-from datetime import datetime, time
+import random
+import re
+from datetime import datetime, timedelta
 from pathlib import Path
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
+from zoneinfo import ZoneInfo
 
-# ─────────────────────────────────────────────
-# CONFIGURAÇÕES
-# ─────────────────────────────────────────────
-SESSION_FILE   = Path("session/shopee_session.json")
-LOOP_INTERVAL  = 300          # segundos entre cada varredura (5 min)
-REPLY_DELAY_MIN = 5           # delay humano mínimo (seg)
-REPLY_DELAY_MAX = 10          # delay humano máximo (seg)
+from playwright.async_api import TimeoutError as PWTimeout
+from playwright.async_api import async_playwright
 
-MENSAGEM_RESPOSTA = (
-    "Nosso horário de atendimento é de Segunda-feira a Sexta-feira das 09:00 as 16:00. "
-    "Agradecemos o contato. Equipe PRATIK Distribuidora."
-)
+from schedule_logic import build_message, should_auto_reply
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
+BASE = Path(__file__).parent
+CFG = json.loads((BASE / "config.json").read_text(encoding="utf-8"))
+PROFILE_DIR = BASE / "profile"          # sessão do navegador (NÃO compartilhar)
+STATE_FILE = BASE / "state.json"        # quem já recebeu resposta e quando
+LOG_FILE = BASE / "bot.log"
+TZ = ZoneInfo(CFG["timezone"])
 
-SHOPEE_CHAT_URL = "https://seller.shopee.com.br/portal/chat"
-
-# ─────────────────────────────────────────────
-# HELPERS DE LOG
-# ─────────────────────────────────────────────
-def log(tag: str, msg: str, color: str = ""):
-    cores = {
-        "green":  "\033[92m",
-        "yellow": "\033[93m",
-        "red":    "\033[91m",
-        "cyan":   "\033[96m",
-        "reset":  "\033[0m",
-    }
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c  = cores.get(color, "")
-    r  = cores["reset"]
-    print(f"{c}[{ts}] [{tag}] {msg}{r}")
-
-# ─────────────────────────────────────────────
-# LÓGICA DE HORÁRIO
-# ─────────────────────────────────────────────
-def deve_responder() -> bool:
-    """
-    Retorna True se o bot deve enviar resposta agora.
-    Seg–Sex: responde se hora < 09:01 OU hora >= 16:00
-    Sáb–Dom: sempre responde
-    """
-    agora    = datetime.now()
-    dia_sem  = agora.weekday()   # 0=Seg … 6=Dom
-    hora_att = agora.time()
-
-    inicio_comercial = time(9, 1)    # 09:01
-    fim_comercial    = time(16, 0)   # 16:00
-
-    fim_de_semana = dia_sem >= 5     # Sáb(5) ou Dom(6)
-
-    if fim_de_semana:
-        return True
-
-    # Dias de semana: responde FORA do horário comercial
-    em_horario_comercial = inicio_comercial <= hora_att < fim_comercial
-    return not em_horario_comercial
-
-# ─────────────────────────────────────────────
-# MOVIMENTOS DE MOUSE HUMANIZADOS
-# ─────────────────────────────────────────────
-async def mover_mouse_humano(page, x: int, y: int):
-    """Move o mouse de forma não-linear para simular humano."""
-    passos = random.randint(8, 15)
-    cur_x, cur_y = random.randint(100, 800), random.randint(100, 600)
-    for i in range(passos):
-        fator = (i + 1) / passos
-        nx = int(cur_x + (x - cur_x) * fator + random.randint(-5, 5))
-        ny = int(cur_y + (y - cur_y) * fator + random.randint(-5, 5))
-        await page.mouse.move(nx, ny)
-        await asyncio.sleep(random.uniform(0.03, 0.08))
-
-async def delay_humano():
-    """Espera aleatória entre REPLY_DELAY_MIN e REPLY_DELAY_MAX segundos."""
-    espera = random.uniform(REPLY_DELAY_MIN, REPLY_DELAY_MAX)
-    log("DELAY", f"Simulando comportamento humano… aguardando {espera:.1f}s", "cyan")
-    await asyncio.sleep(espera)
-
-async def digitar_humano(page, selector: str, texto: str):
-    """Digita caractere por caractere com delay variável."""
-    await page.click(selector)
-    await asyncio.sleep(random.uniform(0.3, 0.7))
-    for char in texto:
-        await page.keyboard.type(char)
-        await asyncio.sleep(random.uniform(0.04, 0.12))
-
-# ─────────────────────────────────────────────
-# CORE DO BOT
-# ─────────────────────────────────────────────
-async def buscar_e_responder(page) -> int:
-    """
-    Varre a lista de chats procurando mensagens não lidas.
-    Retorna o número de respostas enviadas neste ciclo.
-    """
-    respostas_enviadas = 0
-
-    try:
-        await page.goto(SHOPEE_CHAT_URL, wait_until="domcontentloaded", timeout=30000)
-        await asyncio.sleep(random.uniform(2, 4))
-    except PlaywrightTimeout:
-        log("ERRO", "Timeout ao carregar página de chat.", "red")
-        return 0
-
-    # ── Seletores da Shopee (Central do Vendedor BR) ──────────────────────────
-    # A Shopee atualiza o front com frequência; ajuste os seletores se necessário.
-    SELETORES_NAO_LIDA = [
-        "[class*='unread-badge']",
-        "[class*='unread_count']",
-        "[class*='badge--unread']",
-        "span[class*='unread']",
-        ".chat-list-item .badge",
-    ]
-
-    SELETORES_INPUT = [
-        "div[contenteditable='true'][class*='input']",
-        "textarea[class*='chat']",
-        "div[contenteditable='true']",
-        "[placeholder*='mensagem']",
-        "[placeholder*='message']",
-    ]
-
-    # Aguarda lista de chats carregar
-    try:
-        await page.wait_for_selector(
-            "[class*='chat-list'], [class*='conversation-list'], [class*='session-list']",
-            timeout=15000
-        )
-    except PlaywrightTimeout:
-        log("AVISO", "Lista de chats não encontrada. Verifique se está logado.", "yellow")
-        return 0
-
-    # Busca itens de chat
-    chat_items = await page.query_selector_all(
-        "[class*='chat-item'], [class*='conversation-item'], [class*='session-item']"
-    )
-
-    if not chat_items:
-        log("INFO", "Nenhum chat encontrado na lista.", "cyan")
-        return 0
-
-    log("SCAN", f"Encontrados {len(chat_items)} chat(s) na lista.", "cyan")
-
-    for idx, item in enumerate(chat_items):
-        # Verifica se há badge de não lida neste item
-        tem_nao_lida = False
-        nome_cliente = f"Cliente #{idx+1}"
-
-        for seletor in SELETORES_NAO_LIDA:
-            badge = await item.query_selector(seletor)
-            if badge:
-                tem_nao_lida = True
-                break
-
-        if not tem_nao_lida:
-            continue
-
-        # Tenta extrair nome do cliente
-        try:
-            nome_el = await item.query_selector(
-                "[class*='name'], [class*='username'], [class*='buyer']"
-            )
-            if nome_el:
-                nome_cliente = (await nome_el.inner_text()).strip() or nome_cliente
-        except Exception:
-            pass
-
-        log("ALVO", f"Mensagem não lida de: {nome_cliente}", "yellow")
-
-        # Clique no chat com mouse humanizado
-        box = await item.bounding_box()
-        if box:
-            cx = int(box["x"] + box["width"] / 2)
-            cy = int(box["y"] + box["height"] / 2)
-            await mover_mouse_humano(page, cx, cy)
-            await asyncio.sleep(random.uniform(0.2, 0.5))
-            await page.mouse.click(cx, cy)
-        else:
-            await item.click()
-
-        await asyncio.sleep(random.uniform(1.5, 3.0))
-
-        # Delay humano antes de responder
-        await delay_humano()
-
-        # Localiza input de mensagem
-        input_el = None
-        for seletor in SELETORES_INPUT:
-            try:
-                input_el = await page.wait_for_selector(seletor, timeout=5000)
-                if input_el:
-                    break
-            except PlaywrightTimeout:
-                continue
-
-        if not input_el:
-            log("ERRO", f"Input de mensagem não encontrado para {nome_cliente}.", "red")
-            continue
-
-        # Digita a resposta de forma humanizada
-        await digitar_humano(page, SELETORES_INPUT[0] if input_el else "body", MENSAGEM_RESPOSTA)
-        await asyncio.sleep(random.uniform(0.5, 1.2))
-
-        # Envia com Enter
-        await page.keyboard.press("Enter")
-        await asyncio.sleep(random.uniform(1.0, 2.0))
-
-        respostas_enviadas += 1
-        log("RESPOSTA ENVIADA", nome_cliente, "green")
-
-        # Pequena pausa antes do próximo chat
-        await asyncio.sleep(random.uniform(2, 4))
-
-    return respostas_enviadas
+CELL = '[data-cy="webchat-conversation-cell-root"]'
+NAME = '[data-cy="webchat-conversation-cell-name"]'
+INPUT = '[data-cy="webchat-conversation-detail-input"] textarea'
+MESSAGES = '[data-cy="webchat-conversation-detail-message-container"]'
+NOME_OK = re.compile(r"^[\w.\-]+$")
 
 
-# ─────────────────────────────────────────────
-# MAIN LOOP
-# ─────────────────────────────────────────────
-async def main():
-    print("""
-╔══════════════════════════════════════════════════════════════╗
-║       SHOPEE AUTO-REPLY BOT — PRATIK Distribuidora           ║
-╠══════════════════════════════════════════════════════════════╣
-║  Horário de resposta automática:                             ║
-║    Seg–Sex  → 16:00 até 09:00 (fora do comercial)           ║
-║    Sáb–Dom  → 24h                                            ║
-╚══════════════════════════════════════════════════════════════╝
-    """)
+def log(msg: str):
+    linha = f"[{datetime.now(TZ):%Y-%m-%d %H:%M:%S}] {msg}"
+    print(linha, flush=True)
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(linha + "\n")
 
-    if not SESSION_FILE.exists():
-        log("ERRO",
-            "Arquivo de sessão não encontrado! Execute 'python login.py' primeiro.",
-            "red")
+
+def carregar_estado() -> dict:
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def salvar_estado(estado: dict):
+    STATE_FILE.write_text(json.dumps(estado, indent=2), encoding="utf-8")
+
+
+def em_cooldown(estado: dict, comprador: str, agora: datetime) -> bool:
+    ultimo = estado.get(comprador)
+    if not ultimo:
+        return False
+    return agora - datetime.fromisoformat(ultimo) < timedelta(hours=CFG["cooldown_hours"])
+
+
+async def expandir_grupo(page, titulo: str):
+    """Abre o grupo da lista (Consulta sem pedido / Todos os compradores) se estiver fechado."""
+    alvo = page.get_by_text(titulo, exact=False).first
+    if not await alvo.count():
         return
+    antes = await page.locator(CELL).count()
+    await alvo.click()
+    await page.wait_for_timeout(1500)
+    if await page.locator(CELL).count() < antes:   # fechou em vez de abrir
+        await alvo.click()
+        await page.wait_for_timeout(1500)
 
+
+# Lê a lista: uma conversa tem "não lidas" quando há um número sozinho no fim da linha.
+JS_NAO_LIDAS = """
+() => [...document.querySelectorAll('[data-cy="webchat-conversation-cell-root"]')].map(c => {
+  const nome = c.querySelector('[data-cy="webchat-conversation-cell-name"]');
+  const num = [...c.querySelectorAll('*')].find(e => e.children.length === 0 && /^\\d{1,3}$/.test(e.textContent.trim()));
+  return {nome: nome ? (nome.getAttribute('title') || nome.innerText).trim() : '', naoLidas: num ? parseInt(num.textContent.trim()) : 0};
+}).filter(x => x.naoLidas > 0 && x.nome)
+"""
+
+
+import re as _re
+DESAFIO = _re.compile(r"captcha|verifica[cç][aã]o de seguran|verifica[cç][aã]o humana|prove que|n[aã]o sou (um )?rob|deslize|arraste o|slide to|verify you|anti-?bot", _re.I)
+
+
+async def desafio_na_tela(page) -> bool:
+    """True se a Shopee mostrou um teste de verificação. O bot NUNCA tenta resolver: ele para."""
+    try:
+        if any(k in page.url.lower() for k in ("verify", "captcha", "security")):
+            return True
+        texto = await page.evaluate("() => document.body ? document.body.innerText.slice(0, 4000) : ''")
+        return bool(DESAFIO.search(texto))
+    except Exception:
+        return False
+
+
+async def ciclo(page, estado: dict, dry_run: bool) -> int:
+    agora = datetime.now(TZ)
+    await page.goto(CFG["chat_url"], wait_until="domcontentloaded", timeout=45000)
+    if "login" in page.url or "authenticate" in page.url:
+        log("ERRO: sessão expirada. Rode 'python bot.py --login' de novo.")
+        raise SystemExit(1)
+    try:
+        await page.wait_for_selector("text=Todos os Chats", timeout=30000)
+    except PWTimeout:
+        log("AVISO: tela de chat não carregou.")
+        return 0
+    await page.get_by_text("Todos os Chats", exact=True).first.click()
+    await page.wait_for_timeout(2000)
+    # Espera a lista carregar. Só mexe nos grupos se a lista estiver vazia (evita fechar um grupo aberto).
+    try:
+        await page.wait_for_selector(CELL, timeout=20000)
+    except PWTimeout:
+        pass
+    await page.wait_for_timeout(3000)
+    if await page.locator(CELL).count() == 0:
+        for grupo in ("Consulta sem pedido", "Todos os compradores"):
+            await expandir_grupo(page, grupo)
+    log(f"{await page.locator(CELL).count()} conversa(s) na lista.")
+
+    if await desafio_na_tela(page):
+        log("PARADO: a Shopee pediu verificação de segurança. Resolva você mesmo no navegador e só depois rode o bot de novo.")
+        raise SystemExit(2)
+    pendentes = await page.evaluate(JS_NAO_LIDAS)
+    log(f"{len(pendentes)} conversa(s) com mensagem não lida.")
+    enviadas = 0
+    mensagem = build_message(agora, CFG)
+
+    for item in pendentes:
+        nome = item["nome"]
+        if enviadas >= CFG["max_replies_per_cycle"]:
+            log("Limite por ciclo atingido; o resto fica para o próximo.")
+            break
+        if not NOME_OK.match(nome):
+            log(f"Pulei '{nome}': nome fora do padrão.")
+            continue
+        if em_cooldown(estado, nome, agora):
+            log(f"Pulei {nome}: já recebeu resposta nas últimas {CFG['cooldown_hours']}h.")
+            continue
+        if dry_run:
+            log(f"[DRY-RUN] responderia {nome} ({item['naoLidas']} não lida(s)).")
+            continue
+
+        celula = page.locator(CELL).filter(has=page.locator(f'{NAME}[title="{nome}"]')).first
+        await celula.click()
+        try:
+            caixa = page.locator(INPUT).first
+            await caixa.wait_for(timeout=10000)
+        except PWTimeout:
+            log(f"ERRO: caixa de mensagem não apareceu para {nome}.")
+            continue
+        await page.wait_for_timeout(random.uniform(1500, 3000))
+        await caixa.fill(mensagem)
+        await caixa.press("Enter")
+        await page.wait_for_timeout(2500)
+        if await desafio_na_tela(page):
+            log("PARADO: a Shopee pediu verificação de segurança depois de um envio. Bot encerrado.")
+            raise SystemExit(2)
+        texto = await page.locator(MESSAGES).first.inner_text()
+        if mensagem[:40] in texto:
+            estado[nome] = datetime.now(TZ).isoformat()
+            salvar_estado(estado)
+            enviadas += 1
+            log(f"ENVIADA para {nome}.")
+        else:
+            log(f"AVISO: não consegui confirmar o envio para {nome}.")
+        await page.wait_for_timeout(random.uniform(*CFG["pause_between_replies_seconds"]) * 1000)
+    return enviadas
+
+
+async def principal(args):
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,   # Mude para False para depuração visual
-            args=[
-                "--no-sandbox",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-infobars",
-                f"--user-agent={USER_AGENT}",
-            ]
-        )
-
-        # Carrega contexto com cookies salvos
-        context = await browser.new_context(
-            storage_state=str(SESSION_FILE),
-            user_agent=USER_AGENT,
-            viewport={"width": 1366, "height": 768},
+        ctx = await p.chromium.launch_persistent_context(
+            str(PROFILE_DIR),
+            headless=False if args.login else CFG["headless"],
             locale="pt-BR",
-            timezone_id="America/Sao_Paulo",
+            timezone_id=CFG["timezone"],
+            viewport={"width": 1366, "height": 800},
         )
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
-        # Oculta sinais de automação
-        await context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = { runtime: {} };
-        """)
+        if args.login:
+            await page.goto("https://seller.shopee.com.br/account/login")
+            input("Faça login na Central do Vendedor e depois aperte ENTER aqui... ")
+            await ctx.close()
+            log("Sessão salva em ./profile")
+            return
 
-        page = await context.new_page()
-
-        log("INÍCIO", "Bot iniciado. Entrando no loop de monitoramento…", "green")
-        ciclo = 0
-
+        estado = carregar_estado()
+        log(f"Bot iniciado{' (DRY-RUN)' if args.dry_run else ''}. "
+            f"Humano: {CFG['human_start']}-{CFG['human_end']}, dias {CFG['human_days']}.")
         while True:
-            ciclo += 1
-            agora_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-
-            if deve_responder():
-                log("ATIVO", f"Ciclo #{ciclo} | {agora_str} — Verificando chats não lidos…", "green")
+            agora = datetime.now(TZ)
+            if should_auto_reply(agora, CFG):
                 try:
-                    enviadas = await buscar_e_responder(page)
-                    if enviadas == 0:
-                        log("SCAN", "Nenhuma mensagem nova encontrada.", "cyan")
-                    else:
-                        log("RESUMO", f"{enviadas} resposta(s) enviada(s) neste ciclo.", "green")
-                except Exception as e:
-                    log("ERRO", f"Falha no ciclo #{ciclo}: {e}", "red")
+                    n = await ciclo(page, estado, args.dry_run)
+                    log(f"Ciclo concluído: {n} resposta(s).")
+                except SystemExit:
+                    raise
+                except Exception as e:  # um erro não derruba o bot
+                    log(f"ERRO no ciclo: {e}")
             else:
-                log("AGUARDANDO",
-                    f"Fora do período de gatilho | {agora_str} — Próxima verificação em {LOOP_INTERVAL//60} min.",
-                    "yellow")
-
-            log("SLEEP", f"Aguardando {LOOP_INTERVAL//60} minuto(s)…", "cyan")
-            await asyncio.sleep(LOOP_INTERVAL)
+                log("Horário de atendimento humano: bot em espera.")
+            if args.once:
+                break
+            await asyncio.sleep(CFG["loop_interval_seconds"])
+        await ctx.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--login", action="store_true", help="salvar a sessão (uma vez)")
+    ap.add_argument("--dry-run", action="store_true", help="não envia nada, só mostra")
+    ap.add_argument("--once", action="store_true", help="roda um ciclo e sai")
+    asyncio.run(principal(ap.parse_args()))
