@@ -1,119 +1,42 @@
-🤖 Shopee Auto-Reply Bot — PRATIK Distribuidora
+# Bot de resposta automática Shopee (PRATIK) — v2
 
-Bot de resposta automática para a Central do Vendedor da Shopee.  
-Mantém a Taxa de Resposta durante horários fora do atendimento humano.
+Responde a mensagem automática **fora** do horário de atendimento humano.
+Horários, feriados e texto ficam em `config.json` (padrão: humano seg–sex 13h30–15h30).
 
----
-
-## 📋 Regra de Horário
-
-| Período          | Comportamento                        |
-|------------------|--------------------------------------|
-| Seg–Sex 16:00–09:00 | ✅ Responde automaticamente        |
-| Seg–Sex 09:01–15:59 | ⏸️ Standby (atendimento humano)   |
-| Sábado / Domingo    | ✅ Responde automaticamente (24h) |
-
----
-
-## ⚙️ Instalação
-
-```bash
-# 1. Clone / copie os arquivos para uma pasta
-cd shopee_bot
-
-# 2. Crie um ambiente virtual (recomendado)
+## Instalar (Windows)
+```
 python -m venv venv
-source venv/bin/activate        # Linux/Mac
-venv\Scripts\activate           # Windows
-
-# 3. Instale as dependências
+venv\Scripts\activate
 pip install -r requirements.txt
-
-# 4. Instale os navegadores do Playwright
 playwright install chromium
 ```
 
----
+## Usar
+1. `python bot.py --login` — loga na Central do Vendedor, volta ao terminal e aperta ENTER (uma vez).
+2. `python bot.py --dry-run --once` — mostra quem seria respondido, sem enviar. **Rode antes de tudo.**
+3. `python bot.py` — roda de verdade, a cada 20 minutos (`loop_interval_seconds`), no máximo 3 respostas por ciclo e 1 a 3 minutos entre elas.
 
-## 🚀 Uso
+## Regras
+- Fora da janela humana, em fins de semana e em feriados: responde.
+- Dentro da janela humana: fica em espera.
+- Cada comprador recebe no máximo 1 resposta a cada 12h (`cooldown_hours`).
+- A mensagem diz quando a equipe volta ("hoje/amanhã/segunda-feira às 13h30").
+- Para mudar horário: edite `human_start`, `human_end`, `human_days` (0=segunda) e `holidays`.
+  Acrescente os feriados municipais de São Carlos, que não estão na lista.
 
-### Passo 1 — Salvar a sessão (apenas uma vez)
+## Status: em teste
+A Shopee já mostrou verificação humana ("teste") e a página `/verify/traffic/error` com este bot, até em dry-run. O bot **para** quando detecta isso (código de saída 2) e nunca tenta resolver nem driblar a verificação: resolva você mesmo no navegador. Não trate como pronto para rodar sem acompanhar. Alternativa estável: API oficial da Shopee Open Platform.
 
-```bash
-python login.py
-```
+## Limites
+- Não está incluso nada para esconder que é automação (como o bot antigo fazia). Isso não é
+  necessário e aumenta o risco, não diminui.
+- Se a Shopee mudar a tela, os seletores `data-cy` no topo de `bot.py` precisam de ajuste.
+- `profile/` guarda sua sessão: não compartilhe nem suba no GitHub (já está no `.gitignore`).
+- Testes do horário: `python -m unittest`.
 
-O navegador abrirá **visivelmente**. Faça o login normalmente na Shopee Central do Vendedor. Quando estiver na página principal, pressione **ENTER** no terminal.  
-Isso cria o arquivo `session/shopee_session.json`.
-
-### Passo 2 — Iniciar o bot
-
-```bash
-python bot.py
-```
-
-O bot roda em **loop infinito** verificando novas mensagens a cada **5 minutos**.
-
----
-
-## 📟 Exemplo de Logs
-
-```
-[2025-06-10 17:30:00] [INÍCIO] Bot iniciado. Entrando no loop de monitoramento…
-[2025-06-10 17:30:03] [ATIVO] Ciclo #1 | 10/06/2025 17:30:03 — Verificando chats não lidos…
-[2025-06-10 17:30:08] [SCAN] Encontrados 3 chat(s) na lista.
-[2025-06-10 17:30:09] [ALVO] Mensagem não lida de: João Silva
-[2025-06-10 17:30:09] [DELAY] Simulando comportamento humano… aguardando 7.3s
-[2025-06-10 17:30:17] [RESPOSTA ENVIADA] João Silva
-[2025-06-10 17:30:22] [RESUMO] 1 resposta(s) enviada(s) neste ciclo.
-
-[2025-06-10 10:00:00] [AGUARDANDO] Fora do período de gatilho | 10/06/2025 10:00:00 — Próxima verificação em 5 min.
-```
-
----
-
-## 🔧 Configurações (`bot.py`)
-
-| Variável          | Padrão | Descrição                          |
-|-------------------|--------|------------------------------------|
-| `LOOP_INTERVAL`   | 300    | Segundos entre verificações (5min) |
-| `REPLY_DELAY_MIN` | 5      | Delay mínimo antes de responder    |
-| `REPLY_DELAY_MAX` | 10     | Delay máximo antes de responder    |
-| `MENSAGEM_RESPOSTA` | —    | Texto da resposta automática       |
-
-Para rodar em **modo visível** (depuração), altere em `bot.py`:
-```python
-browser = await p.chromium.launch(headless=False, ...)
-```
-
----
-
-## 🔄 Atualizar Seletores
-
-A Shopee atualiza o front-end periodicamente. Se o bot parar de encontrar mensagens:
-
-1. Abra o DevTools (F12) na página de chat
-2. Inspecione o elemento da bolinha de "não lida"
-3. Atualize a lista `SELETORES_NAO_LIDA` e `SELETORES_INPUT` em `bot.py`
-
----
-
-## 📁 Estrutura do Projeto
-
-```
-shopee_bot/
-├── bot.py              ← Script principal do robô
-├── login.py            ← Script de login (execute uma vez)
-├── requirements.txt    ← Dependências Python
-├── README.md           ← Este arquivo
-└── session/
-    └── shopee_session.json  ← Gerado após login.py
-```
-
----
-
-## ⚠️ Aviso
-
-Mantenha o arquivo `session/shopee_session.json` **privado e seguro** — ele contém seus cookies de sessão.  
-Se a sessão expirar (geralmente 30 dias), execute `python login.py` novamente.
-ME.md…]()
+## Rodar sempre que o PC estiver ligado
+1. Faça os passos "Instalar" e "Usar" 1 e 2 uma vez, na mão.
+2. Dê dois cliques em `instalar_tarefa.bat`: o bot passa a abrir sozinho quando você entra no Windows (e reinicia se cair).
+3. No PC dedicado: Configurações de energia > nunca suspender; entrar no Windows automaticamente; BIOS em "voltar ao ligar após queda de energia".
+4. A resposta automática nativa da Shopee fica DESLIGADA (não conta para a taxa de resposta). O bot digita a mensagem no chat, como uma pessoa, e isso conta. Com o PC desligado ninguém responde: os chats esperam até o PC ligar ou o horário humano.
+5. Olhe `bot.log` de vez em quando. Se a Shopee pedir login de novo, rode `python bot.py --login`.
