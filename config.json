@@ -1,0 +1,35 @@
+{
+  "timezone": "America/Sao_Paulo",
+  "human_days": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "human_start": "13:30",
+  "human_end": "15:30",
+  "holidays": [
+    "2026-12-25",
+    "2027-01-01",
+    "2027-03-26",
+    "2027-04-21",
+    "2027-05-01",
+    "2027-09-07",
+    "2027-10-12",
+    "2027-11-02",
+    "2027-11-15",
+    "2027-11-20",
+    "2027-12-25"
+  ],
+  "auto_reply_message": "Olá! Nosso atendimento com a equipe é de segunda a sexta-feira (exceto feriados), das {inicio} às {fim}. Retornaremos {proximo}. Obrigado pelo contato! Equipe PRATIK Distribuidora.",
+  "loop_interval_seconds": 1200,
+  "cooldown_hours": 12,
+  "max_replies_per_cycle": 3,
+  "pause_between_replies_seconds": [
+    60,
+    180
+  ],
+  "headless": false,
+  "chat_url": "https://seller.shopee.com.br/new-webchat/conversations"
+}
